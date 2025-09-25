@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Camera Tally (OBS WebSocket v5)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    :root { --bg:#000; --fg:#fff; --off:#666; --ready:#1ea34a; --live:#e11d21; --liveoff:#f59e0b; }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; background: var(--bg); color: var(--fg); }
+    .wrap { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 20px; }
+    .badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 70vw; max-width: 900px; min-height: 35vh;
+      border-radius: 24px; font-weight: 800; letter-spacing: .5px;
+      text-transform: uppercase; text-align: center;
+      padding: 24px; font-size: clamp(28px, 7vw, 96px);
+      box-shadow: 0 8px 32px rgba(0,0,0,.45), inset 0 0 0 6px rgba(255,255,255,.08);
+      transition: background .15s ease, transform .15s ease;
+    }
+    .off     { background: var(--off); }
+    .ready   { background: var(--ready); }
+    .live    { background: var(--live); }
+    .liveoff { background: var(--liveoff); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: center; }
+    input, button { background:#111; color:#fff; border:1px solid #333; padding:10px 12px; border-radius:10px; font-size:14px; }
+    input { min-width: 140px; }
+    button { cursor: pointer; }
+    .small { opacity:.8; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="badge" class="badge off">OFF</div>
+    <div class="row">
+      <input id="source" placeholder="Source name (e.g. Cam 1)">
+      <input id="host" placeholder="Host/IP (default localhost)">
+      <input id="port" placeholder="Port" value="4455">
+      <input id="password" placeholder="Password (if set)" type="password">
+      <button id="connect">Connect</button>
+    </div>
+    <div class="row small">
+      Tip: You can prefill via query params, e.g. <code>?source=Cam%201&amp;host=192.168.1.50&amp;port=4455</code>
+    </div>
+  </div>
+
+<script>
+/** -------------------- Utilities -------------------- **/
+const qs = new URLSearchParams(location.search);
+const $ = (id)=>document.getElementById(id);
+$("source").value   = qs.get("source")   || localStorage.getItem("tally_source")   || "";
+$("host").value     = qs.get("host")     || localStorage.getItem("tally_host")     || "";
+$("port").value     = qs.get("port")     || localStorage.getItem("tally_port")     || "4455";
+$("password").value = qs.get("password") || "";
+
+const badge = $("badge");
+function setState(state, label) {
+  badge.className = "badge " + state;
+  badge.textContent = (label || state).toUpperCase();
+}
+
+/** -------------------- OBS v5 WebSocket client -------------------- **/
+let ws, reqId = 0;
+const pending = new Map();
+let programScene = null, previewScene = null;
+let watchedSource = "";
+
+function sendRequest(requestType, requestData={}) {
+  const id = "req_" + (++reqId);
+  const payload = { op:6, d:{ requestType, requestId:id, requestData } };
+  ws.send(JSON.stringify(payload));
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    setTimeout(()=>{
+      if (pending.has(id)) { pending.delete(id); reject(new Error("Timeout: " + requestType)); }
+    }, 5000);
+  });
+}
+
+// base64 helpers
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+async function sha256(str) {
+  const enc = new TextEncoder().encode(str);
+  const digest = await crypto.subtle.digest("SHA-256", enc);
+  return new Uint8Array(digest);
+}
+async function computeAuth(password, salt, challenge) {
+  const s1 = await sha256(password + salt);
+  const s1b64 = b64(s1);
+  const s2 = await sha256(s1b64 + challenge);
+  return b64(s2);
+}
+
+function updateTallyForSource() {
+  if (!programScene && !previewScene) { setState("off", "OFF"); return; }
+  let inProgram = false, inPreview = false;
+
+  const checkLists = async () => {
+    if (programScene) {
+      const progList = await sendRequest("GetSceneItemList", { sceneName: programScene });
+      inProgram = !!(progList?.d?.responseData?.sceneItems || []).find(it => it.sourceName === watchedSource && it.sceneItemEnabled !== false);
+    }
+    if (previewScene) {
+      const prevList = await sendRequest("GetSceneItemList", { sceneName: previewScene });
+      inPreview = !!(prevList?.d?.responseData?.sceneItems || []).find(it => it.sourceName === watchedSource && it.sceneItemEnabled !== false);
+    }
+
+    if (inProgram && inPreview) setState("live", "LIVE");
+    else if (inProgram && !inPreview) setState("liveoff", "LIVE-OFF");
+    else if (!inProgram && inPreview) setState("ready", "READY");
+    else setState("off", "OFF");
+  };
+
+  // fire & forget (errors set OFF)
+  checkLists().catch(()=> setState("off","OFF"));
+}
+
+function hookEvents() {
+  ws.addEventListener("message", async (evt) => {
+    const msg = JSON.parse(evt.data);
+
+    // Hello -> Identify (handle auth if required)
+    if (msg.op === 0 && msg.d) {
+      const d = msg.d;
+      const subsAll = 0x7fffffff; // subscribe to all events
+
+      if (d.authentication && d.authentication.challenge) {
+        try {
+          const pw = $("password").value || "";
+          const auth = await computeAuth(pw, d.authentication.salt, d.authentication.challenge);
+          ws.send(JSON.stringify({ op:1, d:{ rpcVersion: d.rpcVersion, eventSubscriptions: subsAll, authentication: auth } }));
+        } catch (e) {
+          console.error(e);
+          setState("off","AUTH FAIL");
+        }
+      } else {
+        ws.send(JSON.stringify({ op:1, d:{ rpcVersion: d.rpcVersion, eventSubscriptions: subsAll } }));
+      }
+      return;
+    }
+
+    // Identified -> bootstrap current scenes
+    if (msg.op === 2) {
+      // Get current program/preview scenes
+      sendRequest("GetCurrentProgramScene").then(r => {
+        programScene = r?.d?.responseData?.currentProgramSceneName || null;
+        return sendRequest("GetCurrentPreviewScene").catch(()=>null);
+      }).then(r => {
+        previewScene = r?.d?.responseData?.currentPreviewSceneName || null;
+        updateTallyForSource();
+      }).catch(()=> setState("off","OFF"));
+      return;
+    }
+
+    // Requests responses
+    if (msg.op === 7 && msg.d && msg.d.requestId) {
+      const cb = pending.get(msg.d.requestId);
+      if (cb) {
+        pending.delete(msg.d.requestId);
+        if (msg.d.requestStatus?.result) cb.resolve(msg);
+        else cb.reject(new Error(msg.d.requestStatus?.comment || "Request failed"));
+      }
+      return;
+    }
+
+    // Events
+    if (msg.op === 5 && msg.d) {
+      const ev = msg.d;
+      if (ev.eventType === "CurrentProgramSceneChanged") {
+        programScene = ev.eventData?.sceneName || null;
+        updateTallyForSource();
+      }
+      if (ev.eventType === "CurrentPreviewSceneChanged") {
+        previewScene = ev.eventData?.sceneName || null;
+        updateTallyForSource();
+      }
+      if (ev.eventType === "SceneItemEnableStateChanged" || ev.eventType === "SceneItemRemoved" || ev.eventType === "SceneItemCreated") {
+        // recompute if the change affects our watched source's scene
+        updateTallyForSource();
+      }
+    }
+  });
+
+  ws.addEventListener("close", () => setState("off","DISCONNECTED"));
+  ws.addEventListener("error", () => setState("off","ERROR"));
+}
+
+$("connect").addEventListener("click", () => {
+  watchedSource = ($("source").value || "").trim();
+  const host = ($("host").value || "localhost").trim();
+  const port = parseInt($("port").value || "4455", 10);
+  const url = `ws://${host}:${port}`;
+
+  localStorage.setItem("tally_source", watchedSource);
+  localStorage.setItem("tally_host", host);
+  localStorage.setItem("tally_port", String(port));
+
+  if (!watchedSource) { setState("off","SET SOURCE"); return; }
+
+  try {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+    ws = new WebSocket(url);
+    setState("off","CONNECTING");
+    hookEvents();
+  } catch (e) {
+    console.error(e);
+    setState("off","ERROR");
+  }
+});
+
+// Auto-connect if params provided
+if (qs.get("auto") === "1" || (qs.has("host") && qs.has("source"))) {
+  $("connect").click();
+}
+</script>
+</body>
+</html>
